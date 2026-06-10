@@ -6,20 +6,19 @@ on:
   workflow_dispatch:
     inputs:
       bump:
-        description: "Version bump type"
+        description: Version bump type
         required: true
         default: patch
         type: choice
         options: [patch, minor, major]
 
+permissions:
+  contents: write
+
 jobs:
   release:
     name: Tag & Release
     runs-on: ubuntu-latest
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
-    permissions:
-      contents: write
 
     steps:
       - name: Checkout
@@ -27,82 +26,99 @@ jobs:
         with:
           fetch-depth: 0
 
-      # ── Determine current version ──────────────────────────────────────────
       - name: Get latest tag
-        id: latest
+        id: latest_tag
         run: |
-          tag=$(git tag --list 'v*' --sort=-version:refname | head -1)
-          echo "tag=${tag:-v0.0.0}" >> "$GITHUB_OUTPUT"
+          TAG=$(git tag --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
+          echo "tag=${TAG:-v0.0.0}" >> "$GITHUB_OUTPUT"
 
       - name: Check for new commits since last tag
-        id: check
+        id: has_commits
         run: |
-          tag="${{ steps.latest.outputs.tag }}"
-          if [ "$tag" = "v0.0.0" ]; then
-            echo "has_commits=true" >> "$GITHUB_OUTPUT"
+          LAST="${{ steps.latest_tag.outputs.tag }}"
+          if [ "$LAST" = "v0.0.0" ]; then
+            COUNT=$(git rev-list --count HEAD)
           else
-            count=$(git rev-list "${tag}..HEAD" --count)
-            echo "has_commits=$([ "$count" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+            COUNT=$(git rev-list --count "${LAST}..HEAD")
+          fi
+          echo "count=${COUNT}" >> "$GITHUB_OUTPUT"
+
+      - name: Skip if nothing to release
+        if: steps.has_commits.outputs.count == '0'
+        run: |
+          echo "No new commits since ${{ steps.latest_tag.outputs.tag }} — skipping release."
+          exit 0
+
+      - name: Determine bump type from conventional commits
+        id: bump_type
+        if: steps.has_commits.outputs.count != '0' && github.event_name == 'push'
+        run: |
+          LAST="${{ steps.latest_tag.outputs.tag }}"
+          if [ "$LAST" = "v0.0.0" ]; then
+            LOG=$(git log --pretty=format:"%s")
+          else
+            LOG=$(git log "${LAST}..HEAD" --pretty=format:"%s")
           fi
 
-      # ── Derive bump type from conventional commits (push trigger only) ─────
-      - name: Derive bump from commits
-        id: derive
-        if: steps.check.outputs.has_commits == 'true' && github.event_name == 'push'
-        run: |
-          tag="${{ steps.latest.outputs.tag }}"
-          range=$([ "$tag" = "v0.0.0" ] && echo "HEAD" || echo "${tag}..HEAD")
-          if git log $range --pretty="%s" | grep -qE "^(feat|fix|refactor|perf|chore|docs|style|test|ci|build)(\(.+\))?!:"; then
+          if echo "$LOG" | grep -qE '^(feat|fix|refactor|perf|style|docs|chore|ci|test)(\(.+\))?!:'; then
             echo "bump=major" >> "$GITHUB_OUTPUT"
-          elif git log $range --pretty="%s" | grep -qE "^feat(\(.+\))?:"; then
+          elif echo "$LOG" | grep -qE '^feat(\(.+\))?:'; then
             echo "bump=minor" >> "$GITHUB_OUTPUT"
           else
             echo "bump=patch" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Resolve bump type
-        id: bump
-        if: steps.check.outputs.has_commits == 'true'
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "type=${{ inputs.bump }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "type=${{ steps.derive.outputs.bump }}" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Use manual bump type
+        id: manual_bump
+        if: steps.has_commits.outputs.count != '0' && github.event_name == 'workflow_dispatch'
+        run: echo "bump=${{ inputs.bump }}" >> "$GITHUB_OUTPUT"
 
-      # ── Compute next version ───────────────────────────────────────────────
-      - name: Compute next version
-        id: version
-        if: steps.check.outputs.has_commits == 'true'
+      - name: Calculate next version
+        id: next_version
+        if: steps.has_commits.outputs.count != '0'
         run: |
-          current="${{ steps.latest.outputs.tag }}"
-          current="${current#v}"
-          IFS='.' read -r major minor patch <<< "$current"
-          case "${{ steps.bump.outputs.type }}" in
-            major) major=$((major + 1)); minor=0; patch=0 ;;
-            minor) minor=$((minor + 1)); patch=0 ;;
-            patch) patch=$((patch + 1)) ;;
+          BUMP="${{ steps.bump_type.outputs.bump || steps.manual_bump.outputs.bump }}"
+          CURRENT="${{ steps.latest_tag.outputs.tag }}"
+          VERSION="${CURRENT#v}"
+          MAJOR=$(echo "$VERSION" | cut -d. -f1)
+          MINOR=$(echo "$VERSION" | cut -d. -f2)
+          PATCH=$(echo "$VERSION" | cut -d. -f3)
+
+          case "$BUMP" in
+            major) MAJOR=$((MAJOR+1)); MINOR=0; PATCH=0 ;;
+            minor) MINOR=$((MINOR+1)); PATCH=0 ;;
+            patch) PATCH=$((PATCH+1)) ;;
           esac
-          echo "next=v${major}.${minor}.${patch}" >> "$GITHUB_OUTPUT"
 
-      # ── Tag and publish release ────────────────────────────────────────────
-      - name: Create tag
-        if: steps.check.outputs.has_commits == 'true'
+          echo "version=v${MAJOR}.${MINOR}.${PATCH}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate changelog
+        id: changelog
+        if: steps.has_commits.outputs.count != '0'
         run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag "${{ steps.version.outputs.next }}"
-          git push origin "${{ steps.version.outputs.next }}"
+          LAST="${{ steps.latest_tag.outputs.tag }}"
+          if [ "$LAST" = "v0.0.0" ]; then
+            NOTES=$(git log --pretty=format:"- %s (%h)" | head -50)
+          else
+            NOTES=$(git log "${LAST}..HEAD" --pretty=format:"- %s (%h)")
+          fi
+          # Export multi-line value safely
+          {
+            echo "notes<<EOF"
+            echo "$NOTES"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Create GitHub release
-        if: steps.check.outputs.has_commits == 'true'
+      - name: Create tag and GitHub release
+        if: steps.has_commits.outputs.count != '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ steps.version.outputs.next }}" \
-            --title "${{ steps.version.outputs.next }}" \
-            --generate-notes
-
-      - name: No new commits — skipping release
-        if: steps.check.outputs.has_commits != 'true'
-        run: echo "No commits since ${{ steps.latest.outputs.tag }} — release skipped."
+          VERSION="${{ steps.next_version.outputs.version }}"
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag "$VERSION"
+          git push origin "$VERSION"
+          gh release create "$VERSION" \
+            --title "$VERSION" \
+            --notes "${{ steps.changelog.outputs.notes }}"
